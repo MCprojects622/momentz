@@ -590,10 +590,18 @@ function InvitePanel({ onClose }) {
 function SwipeVideo({ entry, isActive }) {
   const videoRef = useRef(null);
   const [videoUrl, setVideoUrl] = useState(null);
+  const [saveUrl, setSaveUrl] = useState(null);
   useEffect(() => {
     if (!entry.video_path) return;
     sb.storage.from("videos").createSignedUrl(entry.video_path, 3600).then(({ data }) => { if (data?.signedUrl) setVideoUrl(data.signedUrl); });
-  }, [entry.video_path]);
+    // A second private link that tells the phone to save the file instead of playing it.
+    // The file name uses the date and time of the entry, and keeps the video's real file type.
+    const ext = entry.video_path.split(".").pop();
+    const d = new Date(entry.created_at);
+    const pad = (n) => String(n).padStart(2, "0");
+    const fileName = `momentz-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.${ext}`;
+    sb.storage.from("videos").createSignedUrl(entry.video_path, 3600, { download: fileName }).then(({ data }) => { if (data?.signedUrl) setSaveUrl(data.signedUrl); });
+  }, [entry.video_path, entry.created_at]);
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !videoUrl) return;
@@ -607,7 +615,10 @@ function SwipeVideo({ entry, isActive }) {
         : <div style={{ width: "100%", height: "100%", background: "#111", display: "flex", alignItems: "center", justifyContent: "center" }}><Spinner color="#fff" /></div>}
       <div style={{ position: "absolute", inset: 0, background: "linear-gradient(to top, rgba(0,0,0,0.88) 0%, transparent 50%)" }} />
       <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, padding: "24px 20px 52px" }}>
-        <div style={{ fontSize: 9, color: "rgba(255,255,255,0.5)", letterSpacing: "0.2em", textTransform: "uppercase", marginBottom: 8 }}>{fmtDate(entry.created_at)} · {fmtTime(entry.created_at)}</div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <div style={{ fontSize: 9, color: "rgba(255,255,255,0.5)", letterSpacing: "0.2em", textTransform: "uppercase" }}>{fmtDate(entry.created_at)} · {fmtTime(entry.created_at)}</div>
+          {saveUrl && <a href={saveUrl} style={{ fontSize: 11, color: "#fff", background: "rgba(255,255,255,0.18)", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 4, padding: "9px 16px", textDecoration: "none", letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 600 }}>↓ Save</a>}
+        </div>
         {moods.length > 0 && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
             {moods.map((m, i) => <div key={m} style={{ background: i % 2 === 0 ? "rgba(232,160,168,0.4)" : "rgba(143,186,154,0.4)", border: `1px solid ${i % 2 === 0 ? "rgba(232,160,168,0.5)" : "rgba(143,186,154,0.5)"}`, color: "#fff", borderRadius: 4, padding: "4px 10px", fontSize: 11 }}>{m}</div>)}
