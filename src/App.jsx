@@ -587,38 +587,113 @@ function InvitePanel({ onClose }) {
   );
 }
 
+// ── Save as MP4 ───────────────────────────────────────────────────────────
+// Momentz recorded videos as WebM. This remakes one as an MP4, right here on the phone.
+// blob = the original video. onProgress gets a number from 0 to 1. The original isn't changed.
+async function convertToMp4(blob, onProgress, isCancelled) {
+  // The converter is a big file, so it is only loaded when someone taps Save.
+  const t = await import("./mp4-tools.js");
+  // MP4 sound uses a format called AAC. If the browser can't make AAC itself, use the built-in backup.
+  if (!(await t.canEncodeAudio("aac"))) t.registerAacEncoder();
+
+  const input = new t.Input({ source: new t.BlobSource(blob), formats: t.ALL_FORMATS });
+  const output = new t.Output({ format: new t.Mp4OutputFormat({ fastStart: "in-memory" }), target: new t.BufferTarget() });
+  const conversion = await t.Conversion.init({
+    input, output,
+    video: { codec: "avc", bitrate: 2500000 },
+    audio: { codec: "aac", bitrate: 128000 },
+  });
+  // Stop if the picture or the sound can't be converted, so we never save half a video.
+  if (!conversion.isValid || conversion.discardedTracks.length > 0) throw new Error("This browser can't convert this video.");
+  conversion.onProgress = (p) => { if (isCancelled()) conversion.cancel(); else onProgress(p); };
+  await conversion.execute();
+  return new Blob([output.target.buffer], { type: "video/mp4" });
+}
+
+// The file name uses the date and time of the entry, like momentz-2026-05-27-143005.
+// Framd reads the date from the name, so the video lands on the right day there.
+function videoFileName(entry) {
+  const d = new Date(entry.created_at);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `momentz-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+const videoFileType = (entry) => (entry.video_path || "").split(".").pop().toLowerCase();
+
+// Hand a finished file to the browser's downloads.
+function downloadFile(url, name) {
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
 function SwipeVideo({ entry, isActive }) {
   const videoRef = useRef(null);
   const [videoUrl, setVideoUrl] = useState(null);
   const [saveUrl, setSaveUrl] = useState(null);
+  const [saveText, setSaveText] = useState(null); // what the button says while it works
+  const [saveError, setSaveError] = useState(null);
+  const [mp4Url, setMp4Url] = useState(null); // the finished MP4, once it's made
+  const closedRef = useRef(false);
+  const ext = videoFileType(entry);
+  const baseName = videoFileName(entry);
+  const isWebm = ext === "webm";
+  const saving = saveText !== null;
   useEffect(() => {
     if (!entry.video_path) return;
     sb.storage.from("videos").createSignedUrl(entry.video_path, 3600).then(({ data }) => { if (data?.signedUrl) setVideoUrl(data.signedUrl); });
-    // A second private link that tells the phone to save the file instead of playing it.
-    // The file name uses the date and time of the entry, and keeps the video's real file type.
-    const ext = entry.video_path.split(".").pop();
-    const d = new Date(entry.created_at);
-    const pad = (n) => String(n).padStart(2, "0");
-    const fileName = `momentz-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.${ext}`;
-    sb.storage.from("videos").createSignedUrl(entry.video_path, 3600, { download: fileName }).then(({ data }) => { if (data?.signedUrl) setSaveUrl(data.signedUrl); });
-  }, [entry.video_path, entry.created_at]);
+    // A second private link that tells the phone to save the original file instead of playing it.
+    sb.storage.from("videos").createSignedUrl(entry.video_path, 3600, { download: `${baseName}.${ext}` }).then(({ data }) => { if (data?.signedUrl) setSaveUrl(data.signedUrl); });
+  }, [entry.video_path, baseName, ext]);
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !videoUrl) return;
     if (isActive) { vid.muted = false; vid.currentTime = 0; vid.play().catch(() => { vid.muted = true; vid.play().catch(() => {}); }); }
     else { vid.muted = true; vid.pause(); vid.currentTime = 0; }
-  }, [isActive, videoUrl]);
+  }, [isActive, videoUrl, saving]);
+  // Leaving the full screen view stops a conversion that is still running.
+  useEffect(() => { closedRef.current = false; return () => { closedRef.current = true; }; }, []);
+  // Free the phone's memory when a finished MP4 is no longer needed.
+  useEffect(() => { return () => { if (mp4Url) URL.revokeObjectURL(mp4Url); }; }, [mp4Url]);
+
+  const saveAsMp4 = async () => {
+    setSaveError(null); setSaveText("Getting video...");
+    let awake = null;
+    try { awake = await navigator.wakeLock.request("screen"); } catch {} // keep the screen on
+    try {
+      const { data: original, error } = await sb.storage.from("videos").download(entry.video_path);
+      if (error) throw error;
+      if (closedRef.current) return;
+      setSaveText("Converting 0%");
+      const mp4 = await convertToMp4(original, (p) => setSaveText(`Converting ${Math.floor(p * 100)}%`), () => closedRef.current);
+      if (closedRef.current) return;
+      const url = URL.createObjectURL(mp4);
+      setMp4Url(url);
+      downloadFile(url, `${baseName}.mp4`);
+    } catch (e) {
+      if (!closedRef.current) setSaveError(e?.message || "Something went wrong.");
+    } finally {
+      awake?.release().catch(() => {});
+      setSaveText(null);
+    }
+  };
+
+  const saveStyle = { fontSize: 11, color: "#fff", background: "rgba(255,255,255,0.18)", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 4, padding: "9px 16px", textDecoration: "none", letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 600, fontFamily: "inherit", cursor: "pointer", whiteSpace: "nowrap" };
   const moods = entry.moods || [];
   return (
     <div style={{ position: "absolute", inset: 0 }}>
-      {videoUrl ? <video ref={videoRef} src={videoUrl} playsInline loop muted style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+      {/* Only the video on screen is loaded, and it pauses during a conversion: phones can only handle a few at once. */}
+      {!isActive || saving ? <div style={{ width: "100%", height: "100%", background: entry.thumbnail ? `#111 url(${entry.thumbnail}) center / cover` : "#111" }} /> : videoUrl ? <video ref={videoRef} src={videoUrl} playsInline loop muted style={{ width: "100%", height: "100%", objectFit: "cover" }} />
         : <div style={{ width: "100%", height: "100%", background: "#111", display: "flex", alignItems: "center", justifyContent: "center" }}><Spinner color="#fff" /></div>}
       <div style={{ position: "absolute", inset: 0, background: "linear-gradient(to top, rgba(0,0,0,0.88) 0%, transparent 50%)" }} />
       <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, padding: "24px 20px 52px" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
           <div style={{ fontSize: 9, color: "rgba(255,255,255,0.5)", letterSpacing: "0.2em", textTransform: "uppercase" }}>{fmtDate(entry.created_at)} · {fmtTime(entry.created_at)}</div>
-          {saveUrl && <a href={saveUrl} style={{ fontSize: 11, color: "#fff", background: "rgba(255,255,255,0.18)", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 4, padding: "9px 16px", textDecoration: "none", letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 600 }}>↓ Save</a>}
+          {!isWebm ? (saveUrl && <a href={saveUrl} style={saveStyle}>↓ Save</a>)
+            : mp4Url ? <a href={mp4Url} download={`${baseName}.mp4`} style={saveStyle}>↓ Save again</a>
+            : <button onClick={saveAsMp4} disabled={saving} style={saveStyle}>{saveText || "↓ Save MP4"}</button>}
         </div>
+        {saving && <div style={{ fontSize: 12, color: "#fff", marginBottom: 10 }}>Keep this screen open until it's done.</div>}
+        {saveError && <div style={{ fontSize: 12, color: "#fff", marginBottom: 10 }}>Couldn't make the MP4: {saveError}{saveUrl && <> <a href={saveUrl} style={{ color: "#fff" }}>Save the original WebM instead</a></>}</div>}
         {moods.length > 0 && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
             {moods.map((m, i) => <div key={m} style={{ background: i % 2 === 0 ? "rgba(232,160,168,0.4)" : "rgba(143,186,154,0.4)", border: `1px solid ${i % 2 === 0 ? "rgba(232,160,168,0.5)" : "rgba(143,186,154,0.5)"}`, color: "#fff", borderRadius: 4, padding: "4px 10px", fontSize: 11 }}>{m}</div>)}
@@ -659,6 +734,12 @@ export default function App() {
   const [deleting, setDeleting] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
   const [showFABMenu, setShowFABMenu] = useState(false);
+  // Saving several videos at once
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [batchText, setBatchText] = useState(null); // progress, or null when nothing is being saved
+  const [batchResult, setBatchResult] = useState(null);
+  const stopBatchRef = useRef(false);
 
   const videoRef = useRef(null);
   const mrRef = useRef(null);
@@ -828,6 +909,52 @@ export default function App() {
     setDeleting(false);
   };
 
+  const closeSelect = () => { setSelecting(false); setSelectedIds([]); setBatchResult(null); };
+  const toggleSelected = (id) => { setBatchResult(null); setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]); };
+
+  // Save every picked video, one after another. Doing them one at a time keeps memory use low.
+  // This only reads from storage. Nothing in Momentz is changed or deleted.
+  const saveSelected = async () => {
+    const list = entries.filter(e => selectedIds.includes(e.id) && e.video_path);
+    const stopped = () => stopBatchRef.current;
+    const failed = [];
+    let saved = 0;
+    stopBatchRef.current = false;
+    setBatchResult(null);
+    const warn = (e) => { e.preventDefault(); e.returnValue = ""; }; // ask before closing the page
+    window.addEventListener("beforeunload", warn);
+    let awake = null;
+    try { awake = await navigator.wakeLock.request("screen"); } catch {} // keep the screen on
+    for (let i = 0; i < list.length && !stopped(); i++) {
+      const entry = list[i];
+      const label = `Video ${i + 1} of ${list.length}`;
+      try {
+        setBatchText(`${label} · Getting video`);
+        const { data, error } = await sb.storage.from("videos").download(entry.video_path);
+        if (error) throw error;
+        if (stopped()) break;
+        let file = data, type = videoFileType(entry);
+        if (type === "webm") {
+          file = await convertToMp4(data, (p) => setBatchText(`${label} · Converting ${Math.floor(p * 100)}%`), stopped);
+          type = "mp4";
+        }
+        if (stopped()) break;
+        const url = URL.createObjectURL(file);
+        downloadFile(url, `${videoFileName(entry)}.${type}`);
+        setTimeout(() => URL.revokeObjectURL(url), 60000); // free the memory once the download has had time to finish
+        saved++;
+        setSelectedIds(prev => prev.filter(x => x !== entry.id));
+      } catch {
+        if (!stopped()) failed.push(entry); // skip this one and carry on with the rest
+      }
+    }
+    awake?.release().catch(() => {});
+    window.removeEventListener("beforeunload", warn);
+    setBatchText(null);
+    // Anything that wasn't saved stays ticked, so it's easy to try again.
+    setBatchResult(`${saved} of ${list.length} sent to your downloads.${failed.length ? ` Couldn't save: ${failed.map(e => `${fmtDate(e.created_at)} ${fmtTime(e.created_at)}`).join(", ")}.` : ""}`);
+  };
+
   const deleteWriting = async (entry) => {
     setDeleting(true);
     try {
@@ -907,6 +1034,12 @@ export default function App() {
                 ))}
               </div>
             )}
+            {entries.length > 0 && (
+              <div style={{ padding: "8px 20px", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
+                <div style={{ fontSize: 12, color: C.textMid }}>{selecting ? "Tap the videos you want" : ""}</div>
+                <button onClick={() => { if (selecting) closeSelect(); else { setSelecting(true); setShowFABMenu(false); } }} style={{ background: "none", border: `1px solid ${C.border}`, color: C.text, borderRadius: 4, padding: "7px 14px", fontSize: 10, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 600 }}>{selecting ? "Done" : "Select"}</button>
+              </div>
+            )}
             {camError && <div style={{ margin: "0 20px 10px", padding: 12, background: C.dangerLight, border: `1px solid ${C.danger}33`, borderRadius: 6, fontSize: 12, color: C.danger, flexShrink: 0 }}>{camError}</div>}
             <div style={{ flex: 1, overflowY: "auto", paddingBottom: 90 }}>
               {loadingEntries ? <div style={{ padding: 70, display: "flex", justifyContent: "center" }}><Spinner /></div>
@@ -921,7 +1054,7 @@ export default function App() {
                     {filteredEntries.map((entry, i) => {
                       const moods = entry.moods || [];
                       return (
-                        <div key={entry.id} onClick={() => { setSwipeIndex(i); setView("swipe"); }} style={{ aspectRatio: "9/16", position: "relative", cursor: "pointer", overflow: "hidden", background: C.bgOff, animation: `fadeUp 0.3s ease ${i * 0.02}s both` }}>
+                        <div key={entry.id} onClick={() => { if (selecting) toggleSelected(entry.id); else { setSwipeIndex(i); setView("swipe"); } }} style={{ aspectRatio: "9/16", position: "relative", cursor: "pointer", overflow: "hidden", background: C.bgOff, animation: `fadeUp 0.3s ease ${i * 0.02}s both` }}>
                           {entry.thumbnail ? <img src={entry.thumbnail} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
                             : <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#e8e8e8" }}><Logo size={28} /></div>}
                           <div style={{ position: "absolute", inset: 0, background: "linear-gradient(to top, rgba(0,0,0,0.8) 0%, transparent 55%)" }} />
@@ -932,6 +1065,11 @@ export default function App() {
                           </div>
                           {entry.duration > 0 && <div style={{ position: "absolute", top: 6, right: 6, background: "rgba(0,0,0,0.55)", borderRadius: 3, padding: "2px 5px", fontSize: 8, color: "rgba(255,255,255,0.75)" }}>{fmtDur(entry.duration)}</div>}
                           {entry.source === "upload" && <div style={{ position: "absolute", top: 6, left: 6, background: "rgba(0,0,0,0.55)", borderRadius: 3, padding: "2px 5px", fontSize: 7, color: "rgba(255,255,255,0.65)" }}>↑</div>}
+                          {selecting && (
+                            <div style={{ position: "absolute", inset: 0, background: selectedIds.includes(entry.id) ? "rgba(255,255,255,0.35)" : "transparent", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                              <div style={{ width: 30, height: 30, borderRadius: "50%", border: "2px solid #fff", background: selectedIds.includes(entry.id) ? C.text : "rgba(0,0,0,0.3)", color: "#fff", fontSize: 16, display: "flex", alignItems: "center", justifyContent: "center" }}>{selectedIds.includes(entry.id) ? "✓" : ""}</div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -982,7 +1120,15 @@ export default function App() {
           {tab === "pulse" && <PulseTab user={user} />}
 
           <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, display: "flex", justifyContent: "center", padding: "16px 0 28px", pointerEvents: "none", zIndex: 100, background: "linear-gradient(to top, #fff 60%, transparent)" }}>
-            <div style={{ position: "relative", pointerEvents: "all" }}>
+            {selecting && tab === "video" ? (
+              <div style={{ pointerEvents: "all", width: "100%", maxWidth: 480, padding: "0 20px", textAlign: "center" }}>
+                {batchResult && <div style={{ fontSize: 12, color: C.text, marginBottom: 10, lineHeight: 1.5 }}>{batchResult}</div>}
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button onClick={() => { setBatchResult(null); setSelectedIds(filteredEntries.every(e => selectedIds.includes(e.id)) ? [] : filteredEntries.map(e => e.id)); }} style={{ flex: 1, padding: "13px", borderRadius: 6, background: C.bgOff, border: `1px solid ${C.border}`, color: C.textMid, fontSize: 11, cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>{filteredEntries.length > 0 && filteredEntries.every(e => selectedIds.includes(e.id)) ? "Clear all" : "Select all"}</button>
+                  <button onClick={saveSelected} disabled={selectedIds.length === 0} style={{ flex: 2, padding: "13px", borderRadius: 6, background: C.text, border: "none", color: "#fff", fontSize: 12, cursor: "pointer", fontFamily: "inherit", fontWeight: 700, opacity: selectedIds.length === 0 ? 0.35 : 1 }}>↓ Save {selectedIds.length || ""} as MP4</button>
+                </div>
+              </div>
+            ) : <div style={{ position: "relative", pointerEvents: "all" }}>
               {showFABMenu && tab === "video" && (
                 <div style={{ position: "absolute", bottom: 72, left: "50%", transform: "translateX(-50%)", display: "flex", flexDirection: "column", gap: 8, alignItems: "center", animation: "fadeUp 0.2s ease" }}>
                   <button onClick={openRecorder} style={{ background: C.bg, border: `1px solid ${C.border}`, color: C.text, borderRadius: 6, padding: "10px 20px", fontSize: 11, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap", boxShadow: "0 4px 16px rgba(0,0,0,0.1)", display: "flex", alignItems: "center", gap: 8, letterSpacing: "0.08em", textTransform: "uppercase", fontWeight: 600 }}>⏺ Record Now</button>
@@ -995,7 +1141,7 @@ export default function App() {
                   {tab === "writing" ? "✍" : (showFABMenu ? "×" : "+")}
                 </button>
               )}
-            </div>
+            </div>}
           </div>
           {showFABMenu && <div style={{ position: "fixed", inset: 0, zIndex: 99 }} onClick={() => setShowFABMenu(false)} />}
         </div>
@@ -1106,6 +1252,17 @@ export default function App() {
                 {deleting ? <Spinner size={15} color="#fff" /> : "Delete"}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {batchText && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000, padding: 24 }}>
+          <div style={{ background: C.bg, borderRadius: 12, padding: 28, maxWidth: 320, width: "100%", textAlign: "center" }}>
+            <div style={{ display: "flex", justifyContent: "center" }}><Spinner /></div>
+            <div style={{ fontSize: 15, fontFamily: "Georgia, serif", color: C.text, margin: "16px 0 8px" }}>{batchText}</div>
+            <div style={{ fontSize: 12, color: C.textMid, marginBottom: 20, lineHeight: 1.6 }}>Keep this page open. If your browser asks to download multiple files, choose Allow.</div>
+            <button onClick={() => { stopBatchRef.current = true; setBatchText("Stopping..."); }} style={{ padding: "11px 28px", borderRadius: 6, background: C.bgOff, border: `1px solid ${C.border}`, color: C.textMid, fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>Stop</button>
           </div>
         </div>
       )}
