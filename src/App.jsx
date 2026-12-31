@@ -592,7 +592,7 @@ function InvitePanel({ onClose }) {
 // blob = the original video. onProgress gets a number from 0 to 1. The original isn't changed.
 async function convertToMp4(blob, onProgress, isCancelled) {
   // The converter is a big file, so it is only loaded when someone taps Save.
-  const t = await import("./mp4-tools.js");
+  const t = await import("../mp4-tools.js");
   // MP4 sound uses a format called AAC. If the browser can't make AAC itself, use the built-in backup.
   if (!(await t.canEncodeAudio("aac"))) t.registerAacEncoder();
 
